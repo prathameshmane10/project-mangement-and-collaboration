@@ -17,11 +17,15 @@ export const TASK_STATUS = {
 const taskSchema = new mongoose.Schema({
     title: {
         type: String,
-        required: true
+        required: true,
+        trim: true,
+        maxlength: [150, 'Task title cannot exceed 150 characters'],
     },
     description: {
         type: String,
-        required: true
+        required: true,
+        trim: true,
+        maxlength: [2000, 'Task description cannot exceed 2000 characters'],
     },
     priority: {
         type: String,
@@ -44,7 +48,9 @@ const taskSchema = new mongoose.Schema({
     },
     projectId: {
         type: mongoose.Schema.Types.ObjectId,
-        ref: 'Project'
+        ref: 'Project',
+        required: [true, 'Project reference is required'],
+        index: true,
     },
 
     dueDate: {
@@ -62,8 +68,8 @@ const taskSchema = new mongoose.Schema({
         timestamps: true,
     });
 
-taskSchema.index({ project: 1, status: 1 });
-taskSchema.index({ project: 1, assignedTo: 1 });
+taskSchema.index({ projectId: 1, status: 1 });
+taskSchema.index({ projectId: 1, assignedTo: 1 });
 
 const Task = mongoose.model('Task', taskSchema);
 

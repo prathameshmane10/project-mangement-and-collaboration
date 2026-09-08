@@ -1,277 +1,333 @@
-import Task from '../models/Task.js';
-import mongoose from "mongoose";
+import mongoose from 'mongoose';
+import Task, { TASK_PRIORITIES, TASK_STATUS } from '../models/Task.js';
+import Project from '../models/Project.js';
+import User from '../models/User.js';
+import { ApiError } from '../utils/ApiError.js';
 
-export class TaskService {
-    static async createTask(taskData, creatorId) {
-        const { title, description, priority, status, assignedTo, projectId, dueDate, labels } = taskData;
-        const task = await Task.create({
-            title,
-            description,
-            priority,
-            status,
-            assignedTo,
-            projectId,
-            dueDate,
-            labels,
-            createdBy: creatorId
-        });
-        return task;
+const ELEVATED_ROLES = new Set(['SUPER_ADMIN', 'ADMIN']);
+const TASK_POPULATE = [
+    { path: 'projectId', select: 'name description status startDate endDate owner members' },
+    { path: 'assignedTo', select: 'firstName lastName email role' },
+    { path: 'createdBy', select: 'firstName lastName email role' },
+];
+const ALLOWED_SORT_FIELDS = new Set([
+    'title',
+    'priority',
+    'status',
+    'dueDate',
+    'createdAt',
+    'updatedAt',
+]);
+
+const sameId = (left, right) =>
+    left != null && right != null && left.toString() === right.toString();
+
+const isElevated = (user) => ELEVATED_ROLES.has(user.role);
+
+const isProjectParticipant = (project, userId) =>
+    sameId(project.owner, userId) || (project.members ?? []).some((memberId) => sameId(memberId, userId));
+
+const ensureObjectId = (value, label) => {
+    if (!mongoose.Types.ObjectId.isValid(value)) {
+        throw new ApiError(400, `Invalid ${label}`);
+    }
+};
+
+const getProject = async (projectId) => {
+    const project = await Project.findById(projectId);
+    if (!project) {
+        throw new ApiError(404, 'Project not found');
+    }
+    return project;
+};
+
+const getTaskAndProject = async (taskId) => {
+    ensureObjectId(taskId, 'task ID');
+
+    const task = await Task.findById(taskId);
+    if (!task) {
+        throw new ApiError(404, 'Task not found');
     }
 
-    static async getTask(queryParams, currentUser) {
-        const { page = 1, limit = 10, search, status, sort = '-createdAt' } = queryParams;
+    const project = await getProject(task.projectId);
+    return { task, project };
+};
 
-        const pageNum = parseInt(page, 10) || 1;
-        const limitNum = parseInt(limit, 10) || 10;
-        const skip = (pageNum - 1) * limitNum;
+const assertProjectAccess = (project, user) => {
+    if (!isElevated(user) && !isProjectParticipant(project, user._id)) {
+        throw new ApiError(403, 'You do not have access to this project');
+    }
+};
 
+const assertCanManageTask = (task, project, user) => {
+    const isProjectOwner = sameId(project.owner, user._id);
+    const isTaskCreator = sameId(task.createdBy, user._id);
+    const isParticipatingManager = user.role === 'MANAGER' && isProjectParticipant(project, user._id);
+
+    if (!isElevated(user) && !isProjectOwner && !isTaskCreator && !isParticipatingManager) {
+        throw new ApiError(403, 'You do not have permission to manage this task');
+    }
+};
+
+const assertCanUpdateStatus = (task, project, user) => {
+    const isAssignee = sameId(task.assignedTo, user._id);
+    if (isElevated(user) || isAssignee || sameId(task.createdBy, user._id) || isProjectParticipant(project, user._id)) {
+        return;
+    }
+    throw new ApiError(403, 'You do not have permission to change this task status');
+};
+
+const ensureAssignableUser = async (assignedTo, project) => {
+    if (assignedTo === null || assignedTo === undefined) {
+        return;
+    }
+
+    ensureObjectId(assignedTo, 'assigned user ID');
+    const user = await User.findById(assignedTo);
+    if (!user) {
+        throw new ApiError(404, 'Assigned user does not exist');
+    }
+    if (!user.isActive) {
+        throw new ApiError(400, 'Assigned user is inactive');
+    }
+    if (!isProjectParticipant(project, assignedTo)) {
+        throw new ApiError(400, 'Assigned user must be a project owner or member');
+    }
+};
+
+const parsePositiveInteger = (value, field, fallback, maximum) => {
+    if (value === undefined) {
+        return fallback;
+    }
+    if (typeof value !== 'string' && typeof value !== 'number') {
+        throw new ApiError(400, `${field} must be a positive integer`);
+    }
+    const parsed = Number(value);
+    if (!Number.isInteger(parsed) || parsed < 1 || parsed > maximum) {
+        throw new ApiError(400, `${field} must be an integer between 1 and ${maximum}`);
+    }
+    return parsed;
+};
+
+const parseDate = (value, field) => {
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) {
+        throw new ApiError(400, `${field} must be a valid date`);
+    }
+    return date;
+};
+
+const parseSort = (sort) => {
+    if (typeof sort !== 'string' || sort.trim() === '') {
+        throw new ApiError(400, 'sort must be a comma-separated list of task fields');
+    }
+
+    const fields = sort.split(',').map((field) => field.trim()).filter(Boolean);
+    if (fields.length === 0 || fields.some((field) => !ALLOWED_SORT_FIELDS.has(field.replace(/^-/, '')))) {
+        throw new ApiError(400, 'sort contains an unsupported task field');
+    }
+    return fields.join(' ');
+};
+
+const normalizeFilterEnum = (value, field, values) => {
+    if (value === undefined) {
+        return undefined;
+    }
+    if (typeof value !== 'string' || !values.includes(value.toUpperCase())) {
+        throw new ApiError(400, `${field} must be one of: ${values.join(', ')}`);
+    }
+    return value.toUpperCase();
+};
+
+const populateTask = (task) => task.populate(TASK_POPULATE);
+
+export class TaskService {
+    static async createTask(taskData, currentUser) {
+        ensureObjectId(taskData.projectId, 'project ID');
+        const project = await getProject(taskData.projectId);
+
+        if (!['SUPER_ADMIN', 'ADMIN', 'MANAGER'].includes(currentUser.role)) {
+            throw new ApiError(403, 'You do not have permission to create tasks');
+        }
+        assertProjectAccess(project, currentUser);
+        await ensureAssignableUser(taskData.assignedTo, project);
+
+        const task = await Task.create({
+            title: taskData.title.trim(),
+            description: taskData.description.trim(),
+            priority: taskData.priority ?? TASK_PRIORITIES.MEDIUM,
+            status: taskData.status ?? TASK_STATUS.TODO,
+            assignedTo: taskData.assignedTo ?? null,
+            projectId: project._id,
+            dueDate: taskData.dueDate ?? null,
+            labels: taskData.labels?.map((label) => label.trim()) ?? [],
+            createdBy: currentUser._id,
+        });
+
+        return populateTask(task);
+    }
+
+    static async getTasks(queryParams, currentUser) {
+        const {
+            projectId,
+            status,
+            priority,
+            assignedTo,
+            search,
+            dueDateFrom,
+            dueDateTo,
+            page,
+            limit,
+            sort = '-createdAt',
+        } = queryParams;
+
+        const pageNum = parsePositiveInteger(page, 'page', 1, Number.MAX_SAFE_INTEGER);
+        const limitNum = parsePositiveInteger(limit, 'limit', 10, 100);
         const query = {};
 
-        if (status) {
-            query.status = status.toUpperCase();
+        if (projectId !== undefined) {
+            ensureObjectId(projectId, 'project ID');
+            const project = await getProject(projectId);
+            assertProjectAccess(project, currentUser);
+            query.projectId = project._id;
+        } else if (!isElevated(currentUser)) {
+            const projects = await Project.find({
+                $or: [{ owner: currentUser._id }, { members: currentUser._id }],
+            }).select('_id');
+            query.projectId = { $in: projects.map((project) => project._id) };
         }
-        if (search) {
+
+        const normalizedStatus = normalizeFilterEnum(status, 'status', Object.values(TASK_STATUS));
+        if (normalizedStatus) {
+            query.status = normalizedStatus;
+        }
+        const normalizedPriority = normalizeFilterEnum(priority, 'priority', Object.values(TASK_PRIORITIES));
+        if (normalizedPriority) {
+            query.priority = normalizedPriority;
+        }
+
+        if (assignedTo !== undefined) {
+            if (assignedTo === 'unassigned') {
+                query.assignedTo = null;
+            } else {
+                ensureObjectId(assignedTo, 'assigned user ID');
+                query.assignedTo = assignedTo;
+            }
+        }
+
+        if (search !== undefined) {
+            if (typeof search !== 'string') {
+                throw new ApiError(400, 'search must be a string');
+            }
             query.$or = [
                 { title: { $regex: search, $options: 'i' } },
                 { description: { $regex: search, $options: 'i' } },
             ];
         }
-        if (currentUser.role === 'MEMBER') {
-            query.$or = [
-                { createdBy: currentUser._id },
-                { assignedTo: currentUser._id },
-            ]
+
+        if (dueDateFrom !== undefined || dueDateTo !== undefined) {
+            query.dueDate = {};
+            if (dueDateFrom !== undefined) query.dueDate.$gte = parseDate(dueDateFrom, 'dueDateFrom');
+            if (dueDateTo !== undefined) query.dueDate.$lte = parseDate(dueDateTo, 'dueDateTo');
+            if (query.dueDate.$gte && query.dueDate.$lte && query.dueDate.$gte > query.dueDate.$lte) {
+                throw new ApiError(400, 'dueDateFrom must be before or equal to dueDateTo');
+            }
         }
 
-        const sortBy = sort.split(',').join(' ');
-
+        const sortBy = parseSort(sort);
+        const skip = (pageNum - 1) * limitNum;
         const [tasks, totalTasks] = await Promise.all([
             Task.find(query)
-                .populate('createdBy', 'firstName lastName email role')
-                .populate('assignedTo', 'firstName lastName email role')
-                .populate('projectId', 'name description status startDate endDate')
+                .populate(TASK_POPULATE)
                 .sort(sortBy)
                 .skip(skip)
-                .limit(limitNum),
+                .limit(limitNum)
+                .lean(),
             Task.countDocuments(query),
         ]);
-
         const totalPages = Math.ceil(totalTasks / limitNum);
+
         return {
             tasks,
             pagination: {
                 totalTasks,
                 totalPages,
                 currentPage: pageNum,
-                pageSize: limitNum,
+                limit: limitNum,
+                hasNextPage: pageNum < totalPages,
+                hasPrevPage: pageNum > 1,
             },
         };
     }
 
+    // Backward-compatible alias for the original service method name.
+    static async getTask(queryParams, currentUser) {
+        return this.getTasks(queryParams, currentUser);
+    }
+
     static async getTaskById(taskId, currentUser) {
-        if (!mongoose.Types.ObjectId.isValid(taskId)) {
-            throw new ApiError(400, 'Invalid task ID');
-        }
-
-        const task = await Task.findById(taskId)
-            .populate('createdBy', 'firstName lastName email role')
-            .populate('assignedTo', 'firstName lastName email role')
-            .populate('projectId', 'name description status startDate endDate');
-
-        if (!task) {
-            throw new ApiError(404, 'Task not found');
-        }
-
-        if (currentUser.role === 'MEMBER') {
-            const isCreator = task.createdBy._id.toString() === currentUser._id.toString();
-            const isAssignee = task.assignedTo && task.assignedTo._id.toString() === currentUser._id.toString();
-            if (!isCreator && !isAssignee) {
-                throw new ApiError(403, 'You do not have permission to access this task');
-            }
-        }
-
-        return task;
-
+        const { task, project } = await getTaskAndProject(taskId);
+        assertProjectAccess(project, currentUser);
+        return populateTask(task);
     }
 
     static async updateTask(taskId, taskData, currentUser) {
-        if (!mongoose.Types.ObjectId.isValid(taskId)) {
-            throw new ApiError(400, 'Invalid task ID');
-        }
+        const { task, project } = await getTaskAndProject(taskId);
+        assertCanManageTask(task, project, currentUser);
 
-        const task = await Task.findById(taskId);
-        if (!task) {
-            throw new ApiError(404, 'Task not found');
-        }
-
-        if (currentUser.role === 'MEMBER') {
-            const project = task.project;
-            const isOwner = project.owner.toString() === currentUser._id.toString();
-            const isMember = project.members.some(
-                (m) => m.toString() === currentUser._id.toString()
-            );
-            if (!isOwner && !isMember) {
-                throw new ApiError(403, 'You do not have permission to update this task');
+        const allowedUpdates = ['title', 'description', 'priority', 'status', 'assignedTo', 'dueDate', 'labels'];
+        const updateData = {};
+        for (const field of allowedUpdates) {
+            if (taskData[field] !== undefined) {
+                updateData[field] = taskData[field];
             }
         }
 
-        if (updateData.assignedTo) {
-            const userExists = await User.exists({ _id: updateData.assignedTo });
-            if (!userExists) {
-                throw new ApiError(404, 'Assigned user does not exist');
-            }
+        if (updateData.assignedTo !== undefined) {
+            await ensureAssignableUser(updateData.assignedTo, project);
         }
+        if (updateData.title !== undefined) updateData.title = updateData.title.trim();
+        if (updateData.description !== undefined) updateData.description = updateData.description.trim();
+        if (updateData.labels !== undefined) updateData.labels = updateData.labels.map((label) => label.trim());
 
-        const updatedTask = await Task.findByIdAndUpdate(
-            taskId,
-            { $set: updateData },
-            { new: true, runValidators: true } // new: true returns updated doc
-        )
-            .populate('project', 'name status')
-            .populate('assignedTo', 'firstName lastName email')
-            .populate('createdBy', 'firstName lastName email');
-
-        return updatedTask;
+        Object.assign(task, updateData);
+        await task.save();
+        return populateTask(task);
     }
 
     static async deleteTask(taskId, currentUser) {
-        if (!mongoose.Types.ObjectId.isValid(taskId)) {
-            throw new ApiError(400, 'Invalid task ID');
-        }
+        const { task, project } = await getTaskAndProject(taskId);
+        assertCanManageTask(task, project, currentUser);
 
-        const task = await Task.findById(taskId);
-        if (!task) {
-            throw new ApiError(404, 'Task not found');
-        }
-        // Authorization Checks:
-        // 1. SUPER_ADMIN and ADMIN can delete any task.
-        // 2. MANAGER or task creator (createdBy) can delete within their authorized projects.
-        // 3. Regular MEMBER can only delete if they created the task AND belong to the project.
-        const isSuperOrAdmin = ['SUPER_ADMIN', 'ADMIN'].includes(currentUser.role);
-        const isTaskCreator = task.createdBy.toString() === currentUser._id.toString();
-
-        const project = await Project.findById(task.projectId);
-        const isProjectOwner = project.owner.toString() === currentUser._id.toString();
-        const isProjectMember = project.members.some(
-            (m) => m.toString() === currentUser._id.toString()
-        );
-
-        if (!isSuperOrAdmin) {
-            if (!isProjectOwner && !isTaskCreator) {
-                throw new ApiError(
-                    403,
-                    'Access denied. Only project owners, admins, or task creators can delete this task.'
-                );
-            }
-        }
-
-        if (currentUser.role === 'MEMBER' && !isProjectMember) {
-            throw new ApiError(
-                403,
-                'Access denied. You do not belong to the project associated with this task.'
-            );
-        }
-
-        await Task.findByIdAndDelete(taskId);
-        return { deletedTaskId: taskId };
+        await task.deleteOne();
+        return { deletedTaskId: task._id };
     }
 
     static async assignTaskToUser(taskId, assignedToUserId, currentUser) {
-        if (!mongoose.Types.ObjectId.isValid(taskId)) {
-            throw new ApiError(400, 'Invalid task ID or user ID');
-        }
-
-        const task = await Task.findById(taskId);
-        if (!task) {
-            throw new ApiError(404, 'Task not found');
-        }
-
-        const project = task.project;
-
-        // Authorization Check:
-        // Only SUPER_ADMIN, ADMIN, Project Owner, or Task Creator can assign/reassign tasks
-        const isSuperOrAdmin = ['SUPER_ADMIN', 'ADMIN'].includes(currentUser.role);
-        const isProjectOwner = project.owner.toString() === currentUser._id.toString();
-        const isTaskCreator = task.createdBy.toString() === currentUser._id.toString();
-
-        if (!isSuperOrAdmin && !isProjectOwner && !isTaskCreator) {
-            throw new ApiError(
-                403,
-                'Access denied. Only project owners, admins, or task creators can assign this task.'
-            );
-        }
-
-        // If assignedTo is provided (not null), verify target user exists and belongs to project
-        if (assignedToUserId) {
-            const targetUser = await User.findById(assignedToUserId);
-            if (!targetUser) {
-                throw new ApiError(404, 'User to be assigned does not exist');
-            }
-        }
-
-        // Ensure assigned user is part of the project (owner or member)
-        const isOwner = project.owner.toString() === assignedToUserId;
-        const isMember = project.members.some(
-            (memberId) => memberId.toString() === assignedToUserId
-        );
-
-        if (!isOwner && !isMember) {
-            throw new ApiError(
-                400,
-                'Cannot assign task to a user who is not a member of this project.'
-            );
-        }
+        const { task, project } = await getTaskAndProject(taskId);
+        assertCanManageTask(task, project, currentUser);
+        await ensureAssignableUser(assignedToUserId, project);
 
         task.assignedTo = assignedToUserId;
         await task.save();
-
-        return await task.populate([
-            { path: 'project', select: 'name status' },
-            { path: 'assignedTo', select: 'firstName lastName email role' },
-            { path: 'createdBy', select: 'firstName lastName email role' },
-        ]);
+        return populateTask(task);
     }
 
     static async updateTaskStatus(taskId, newStatus, currentUser) {
-        if (!mongoose.Types.ObjectId.isValid(taskId)) {
-            throw new ApiError(400, 'Invalid task ID');
-        }
-        const task = await Task.findById(taskId);
-        if (!task) {
-            throw new ApiError(404, 'Task not found');
+        if (!Object.values(TASK_STATUS).includes(newStatus)) {
+            throw new ApiError(400, `Status must be one of: ${Object.values(TASK_STATUS).join(', ')}`);
         }
 
-        const project = task.project;
-
-        // Authorization Checks:
-        // 1. SUPER_ADMIN, ADMIN, or Project Owner can update status.
-        // 2. Assignee or Task Creator can update status.
-        // 3. Project Member can update status if they belong to the project.
-        const isSuperOrAdmin = ['SUPER_ADMIN', 'ADMIN'].includes(currentUser.role);
-        const isProjectOwner = project.owner.toString() === currentUser._id.toString();
-        const isTaskCreator = task.createdBy.toString() === currentUser._id.toString();
-        const isAssignee = task.assignedTo
-            ? task.assignedTo.toString() === currentUser._id.toString()
-            : false;
-        const isProjectMember = project.members.some(
-            (m) => m.toString() === currentUser._id.toString()
-        );
-
-        const isAuthorized = isSuperOrAdmin || isProjectOwner || isTaskCreator || isAssignee || isProjectMember;
-        if (!isAuthorized) {
-            throw new ApiError(
-                403,
-                'Access denied. You do not have permission to change the status of this task.'
-            );
-        }
+        const { task, project } = await getTaskAndProject(taskId);
+        assertCanUpdateStatus(task, project, currentUser);
 
         task.status = newStatus;
         await task.save();
+        return populateTask(task);
+    }
 
-        return await task.populate([
-            { path: 'project', select: 'name status' },
-            { path: 'assignedTo', select: 'firstName lastName email role' },
-            { path: 'createdBy', select: 'firstName lastName email role' },
-        ]);
+    // Backward-compatible alias for the original intended service name.
+    static async assignTask(taskId, assignedToUserId, currentUser) {
+        return this.assignTaskToUser(taskId, assignedToUserId, currentUser);
     }
 }
